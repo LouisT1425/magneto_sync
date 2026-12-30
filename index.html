@@ -1,0 +1,249 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>le magnéto</title>
+<style>
+  body { font-family: "Courier New", monospace; max-width: 30em; margin: 0 auto; padding: 12px; background: #fff; color: #000; }
+  h1 { font-size: 1.4em; }
+  button, input { font: inherit; font-size: 1.1em; padding: 8px 12px; margin: 4px 0; }
+  input { width: 100%; box-sizing: border-box; }
+  audio { width: 100%; }
+  li { margin-bottom: 8px; word-break: break-all; }
+  #etat { font-weight: bold; }
+  body.rec { background: #c00; color: #fff; }
+  body.rec a { color: #fff; }
+</style>
+</head>
+<body>
+<h1>le magnéto</h1>
+
+<div id="accueil">
+  <p>ton prénom :<br><input id="nom" maxlength="20"></p>
+  <button id="creer">créer un salon (hôte)</button>
+  <hr>
+  <p>code du salon :<br><input id="code" inputmode="numeric" maxlength="6"></p>
+  <button id="rejoindre">rejoindre</button>
+</div>
+
+<div id="salon" hidden>
+  <p id="affcode"></p>
+  <div id="hote" hidden>
+    <p>connectés : <span id="liste">personne</span></p>
+    <button id="start" disabled>ENREGISTRER</button>
+    <button id="stop" disabled>STOP</button>
+  </div>
+</div>
+
+<p id="etat"></p>
+<ul id="fichiers"></ul>
+
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const PREFIXE = 'magneto-louis-';
+const TAILLE_MORCEAU = 256 * 1024;
+const now = () => performance.timeOrigin + performance.now();
+const etat = t => $('etat').textContent = t;
+
+let peer, micro, recorder, hoteConn, timer, verrou;
+let estHote = false, decalage = 0, nom = '';
+const invites = new Map(); // conn -> prénom
+
+async function preparer() {
+  nom = $('nom').value.trim().replace(/[^\p{L}\p{N}_-]/gu, '') || 'anonyme';
+  if (!window.Peer) throw new Error('PeerJS pas chargé, vérifie internet');
+  micro = await navigator.mediaDevices.getUserMedia({
+    audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+  });
+  garderAllume();
+}
+
+async function garderAllume() {
+  try { verrou = await navigator.wakeLock.request('screen'); } catch (e) {}
+}
+document.addEventListener('visibilitychange', () => {
+  if (micro && document.visibilityState === 'visible') garderAllume();
+});
+
+function entrer(code) {
+  $('accueil').hidden = true;
+  $('salon').hidden = false;
+  $('affcode').textContent = 'salon : ' + code;
+  $('hote').hidden = !estHote;
+}
+
+function erreur(e) {
+  etat('erreur : ' + (e.type || e.message));
+  $('creer').disabled = $('rejoindre').disabled = false;
+}
+
+// ---------- hôte ----------
+$('creer').onclick = async () => {
+  $('creer').disabled = true;
+  try { await preparer(); } catch (e) { return erreur(e); }
+  estHote = true;
+  const code = String(Math.floor(100000 + Math.random() * 900000));
+  peer = new Peer(PREFIXE + code);
+  peer.on('open', () => { entrer(code); $('start').disabled = false; etat('prêt'); });
+  peer.on('error', erreur);
+  peer.on('connection', conn => {
+    const recus = {};
+    conn.on('data', m => {
+      if (m.type === 'ping') conn.send({ type: 'pong', t0: m.t0, th: now() });
+      if (m.type === 'pret') { invites.set(conn, m.nom); majListe(); }
+      if (m.type === 'debut') { recus[m.id] = { ...m, morceaux: [] }; conn.send({ type: 'ok' }); }
+      if (m.type === 'morceau') {
+        const f = recus[m.id];
+        f.morceaux.push(m.data);
+        etat('réception de ' + f.fichier + ' : ' + Math.round(100 * f.morceaux.length / f.total) + ' %');
+        if (f.morceaux.length === f.total) {
+          ajouter(new Blob(f.morceaux, { type: f.mime }), f.fichier);
+          delete recus[m.id];
+          etat('reçu : ' + f.fichier);
+        }
+        conn.send({ type: 'ok' });
+      }
+    });
+    conn.on('close', () => { invites.delete(conn); majListe(); });
+  });
+};
+
+function majListe() {
+  $('liste').textContent = [...invites.values()].join(', ') || 'personne';
+}
+const diffuser = m => invites.forEach((_, c) => c.send(m));
+
+$('start').onclick = () => {
+  const prise = new Date().toTimeString().slice(0, 8).replace(/:/g, 'h').replace(/h(\d\d)$/, 'm$1');
+  const a = now() + 3000;
+  diffuser({ type: 'start', a, prise });
+  programmer(a, prise);
+  $('start').disabled = true;
+  $('stop').disabled = false;
+};
+
+$('stop').onclick = () => {
+  diffuser({ type: 'stop' });
+  arreter();
+  $('start').disabled = false;
+  $('stop').disabled = true;
+};
+
+// ---------- invité ----------
+$('rejoindre').onclick = async () => {
+  const code = $('code').value.trim();
+  if (!code) return etat('il manque le code');
+  $('rejoindre').disabled = true;
+  try { await preparer(); } catch (e) { return erreur(e); }
+  peer = new Peer();
+  peer.on('error', erreur);
+  peer.on('open', () => {
+    etat('connexion...');
+    hoteConn = peer.connect(PREFIXE + code, { reliable: true });
+    hoteConn.on('open', () => { entrer(code); synchroniser(); });
+    hoteConn.on('data', recevoirInvite);
+    hoteConn.on('close', () => etat("hôte déconnecté. recharge la page (télécharge tes fichiers d'abord)"));
+  });
+};
+
+let pings = [], accuse = null;
+function synchroniser() {
+  pings = [];
+  etat('synchro des horloges...');
+  hoteConn.send({ type: 'ping', t0: now() });
+}
+
+function recevoirInvite(m) {
+  if (m.type === 'pong') {
+    const t1 = now();
+    pings.push({ allerRetour: t1 - m.t0, decalage: m.th - (m.t0 + t1) / 2 });
+    if (pings.length < 15) return hoteConn.send({ type: 'ping', t0: now() });
+    const mieux = pings.sort((x, y) => x.allerRetour - y.allerRetour)[0];
+    decalage = mieux.decalage;
+    hoteConn.send({ type: 'pret', nom });
+    etat('prêt, attends le départ (précision ~' + Math.ceil(mieux.allerRetour / 2) + ' ms sur le réseau)');
+  }
+  if (m.type === 'start') programmer(m.a - decalage, m.prise);
+  if (m.type === 'stop') arreter();
+  if (m.type === 'ok' && accuse) accuse();
+}
+
+// ---------- enregistrement ----------
+function programmer(quand, prise) {
+  etat('départ dans 3 secondes...');
+  timer = setTimeout(() => demarrer(prise), Math.max(0, quand - now()));
+}
+
+function demarrer(prise) {
+  const mime = ['audio/mp4', 'audio/webm'].find(t => MediaRecorder.isTypeSupported(t));
+  const morceaux = [];
+  recorder = new MediaRecorder(micro, { mimeType: mime, audioBitsPerSecond: 128000 });
+  recorder.ondataavailable = e => morceaux.push(e.data);
+  recorder.onstop = () => {
+    const blob = new Blob(morceaux, { type: recorder.mimeType });
+    const ext = blob.type.includes('mp4') ? 'm4a' : 'webm';
+    const fichier = `${prise}_${nom}.${ext}`;
+    const li = ajouter(blob, fichier);
+    if (!estHote) mettreEnFile(blob, fichier, li);
+  };
+  recorder.start(1000);
+  document.body.className = 'rec';
+  etat('ÇA ENREGISTRE (fais un clap)');
+}
+
+function arreter() {
+  clearTimeout(timer);
+  document.body.className = '';
+  if (recorder && recorder.state !== 'inactive') recorder.stop();
+  etat('stop');
+}
+
+// ---------- fichiers ----------
+function ajouter(blob, fichier) {
+  const li = document.createElement('li');
+  const url = URL.createObjectURL(blob);
+  const a = Object.assign(document.createElement('a'), { href: url, download: fichier, textContent: 'télécharger ' + fichier });
+  const audio = Object.assign(document.createElement('audio'), { controls: true, src: url });
+  li.append(a, document.createElement('br'), audio);
+  $('fichiers').append(li);
+  return li;
+}
+
+// un seul envoi à la fois, avec accusé de réception pour chaque morceau
+let file = Promise.resolve();
+function mettreEnFile(blob, fichier, li) {
+  file = file.then(() => envoyer(blob, fichier)).catch(() => {
+    etat("envoi raté : " + fichier);
+    const b = Object.assign(document.createElement('button'), { textContent: 'renvoyer' });
+    b.onclick = () => { b.remove(); mettreEnFile(blob, fichier, li); };
+    li.append(b);
+  });
+}
+
+function attendreOk(message) {
+  return new Promise((ok, rate) => {
+    if (!hoteConn.open) return rate();
+    const limite = setTimeout(rate, 20000);
+    accuse = () => { clearTimeout(limite); ok(); };
+    hoteConn.send(message);
+  });
+}
+
+async function envoyer(blob, fichier) {
+  const id = Math.random().toString(36).slice(2);
+  const total = Math.ceil(blob.size / TAILLE_MORCEAU);
+  await attendreOk({ type: 'debut', id, fichier, total, mime: blob.type });
+  for (let i = 0; i < total; i++) {
+    const data = await blob.slice(i * TAILLE_MORCEAU, (i + 1) * TAILLE_MORCEAU).arrayBuffer();
+    await attendreOk({ type: 'morceau', id, data });
+    etat('envoi : ' + Math.round(100 * (i + 1) / total) + ' %');
+  }
+  etat("envoyé à l'hôte");
+}
+
+window.onbeforeunload = () => micro ? true : undefined;
+</script>
+</body>
+</html>
